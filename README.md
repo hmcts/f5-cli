@@ -242,8 +242,9 @@ running and relink resolved's stub; `f5-cli status` warns about it.
 Relinking is not always enough: systemd-resolved reads a `/etc/resolv.conf` it
 does not own as its global DNS servers, so if it started while svpn's file was
 still there it keeps the VPN's servers until it restarts. `up` and `down`
-restart it when its global servers are the ones svpn last set (remembered in
-`~/.local/state/f5-cli/vpn-dns`) and no `svpn` is running.
+restart it after relinking svpn's file, and whenever its global servers are
+the ones svpn last set (remembered in `~/.local/state/f5-cli/vpn-dns`) with no
+`svpn` running.
 
 The Docker and `/etc/resolv.conf` problems above are specific to the Linux
 client.

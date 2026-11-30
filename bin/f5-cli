@@ -259,7 +259,7 @@ nameservers() { awk '$1 == "nameserver" {printf " %s", $2}' "$@"; }
 # svpn marks the resolv.conf it writes; the stub it hands back is unmarked.
 svpn_dns() { grep -q 'F5 Networks' "$RESOLV_CONF" 2>/dev/null; }
 
-save_vpn_dns() { mkdir -p "$STATEDIR"; nameservers "$RESOLV_CONF" >"$VPN_DNS_FILE"; }
+save_vpn_dns() { { mkdir -p "$STATEDIR" && nameservers "$RESOLV_CONF" >"$VPN_DNS_FILE"; } 2>/dev/null || true; }
 
 # systemd-resolved takes the nameservers of a resolv.conf it does not own as its
 # global servers. Booting with svpn's file still in place leaves the VPN's
@@ -690,27 +690,37 @@ wait_for_network() {
 # The link's relative target is the one for /etc/resolv.conf itself.
 restore_resolv_conf() {
   [ "$OS" = Linux ] || return 0
-  relink_resolv_conf
-  if stale_global_dns; then
-    warn "systemd-resolved still uses the VPN's DNS but svpn is not running — restarting it"
-    sudo -n systemctl restart systemd-resolved 2>/dev/null \
-      || warn "restart it with: sudo systemctl restart systemd-resolved"
+  if relink_resolv_conf || { [ -L "$RESOLV_CONF" ] && stale_global_dns; }; then
+    restart_resolved
   fi
 }
 
+# Succeeds only when it replaced svpn's own file, whose servers resolved has
+# taken as global ones.
 relink_resolv_conf() {
-  [ -L "$RESOLV_CONF" ] && return 0
+  local from_svpn=1
+  [ -L "$RESOLV_CONF" ] && return 1
   if svpn_dns; then
-    pgrep -x svpn >/dev/null && return 0
+    pgrep -x svpn >/dev/null && return 1
     warn "$RESOLV_CONF still points at the VPN's DNS but svpn is not running — restoring it"
     save_vpn_dns
+    from_svpn=0
   elif ! grep -q stub-resolv.conf "$RESOLV_CONF" 2>/dev/null; then
-    return 0
+    return 1
   fi
   [ -e /run/systemd/resolve/stub-resolv.conf ] \
-    || { warn "$RESOLV_CONF was left by svpn and systemd-resolved is not running — fix it by hand"; return 0; }
+    || { warn "$RESOLV_CONF was left by svpn and systemd-resolved is not running — fix it by hand"; return 1; }
   sudo -n ln -sf ../run/systemd/resolve/stub-resolv.conf "$RESOLV_CONF" 2>/dev/null \
-    || warn "$RESOLV_CONF was left by svpn; relink it with: sudo ln -sf ../run/systemd/resolve/stub-resolv.conf $RESOLV_CONF"
+    || { warn "$RESOLV_CONF was left by svpn; relink it with: sudo ln -sf ../run/systemd/resolve/stub-resolv.conf $RESOLV_CONF"; return 1; }
+  return "$from_svpn"
+}
+
+# Not while the machine shuts down, when `down` runs as the unit stops.
+restart_resolved() {
+  [ "$(systemctl is-system-running 2>/dev/null)" = stopping ] && return 0
+  warn "systemd-resolved still holds the VPN's DNS — restarting it"
+  sudo -n systemctl restart systemd-resolved 2>/dev/null \
+    || warn "restart it with: sudo systemctl restart systemd-resolved"
 }
 
 # The interface that came up since `before` was taken.

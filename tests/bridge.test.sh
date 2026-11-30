@@ -188,7 +188,7 @@ CLIENT
 #!/bin/sh
 [ "\$*" = "-x svpn" ] && [ -f "$T/tun0" ]
 PGREP
-  # resolved's global servers come from $T/global-dns; sudo only logs, and
+  # resolved's global servers come from $T/global-dns; sudo logs, and runs only ln;
   # pkill takes the fake tunnel down rather than the machine's real client.
   cat >"$T/upbin/resolvectl" <<RESOLVECTL
 #!/bin/sh
@@ -197,6 +197,8 @@ RESOLVECTL
   cat >"$T/upbin/sudo" <<SUDO
 #!/bin/sh
 echo "\$*" >>"$T/sudo.log"
+[ "\$2" = ln ] && shift && exec "\$@"
+exit 0
 SUDO
   cat >"$T/upbin/pkill" <<PKILL
 #!/bin/sh
@@ -251,11 +253,16 @@ RESOLV
   [ "$rc" -eq 0 ] && grep -q 'has not set the VPN' "$T/out" && ok "$CASE warns" || no "expected exit 0 and a warning"
 
   CASE="up remembers the VPN's DNS"
+  connected no
+  rm -f "$T/home/.local/state/f5-cli/vpn-dns"
+  F5_RESOLV_CONF="$T/target" container "$T/bridge-up" up
   [ "$(cat "$T/home/.local/state/f5-cli/vpn-dns")" = " 10.11.75.4" ] \
     && ok "$CASE for when svpn has gone" || no "expected the VPN's servers in vpn-dns"
 
   CASE="status with resolved still on the VPN's DNS"
   connected no
+  printf '%s\n' "$STUB" >"$T/stub-resolv"
+  ln -sf "$T/stub-resolv" "$T/up-resolv"
   printf '10.11.75.4 168.63.129.16\n' >"$T/global-dns"
   : >"$T/sudo.log"
   F5_RESOLV_CONF="$T/target" container "$T/bridge-up" status
@@ -275,7 +282,18 @@ RESOLV
   F5_RESOLV_CONF="$T/target" container "$T/bridge-up" down
   rc=$?
   [ "$rc" -eq 0 ] && [ ! -s "$T/sudo.log" ] && ok "$CASE leaves resolved alone" || no "expected no sudo"
-  rm -f "$T/global-dns"
+  rm -f "$T/global-dns" "$T/up-resolv"
+
+  CASE="down after a crash"
+  connected no
+  cp "$T/vpn-resolv" "$T/up-resolv"
+  : >"$T/sudo.log"
+  F5_RESOLV_CONF="$T/target" container "$T/bridge-up" down
+  rc=$?
+  [ "$rc" -eq 0 ] && [ -L "$T/up-resolv" ] && grep -q -- '-n ln -sf' "$T/sudo.log" \
+    && grep -qx -- '-n systemctl restart systemd-resolved' "$T/sudo.log" \
+    && ok "$CASE relinks svpn's leftover file, then restarts resolved" || no "expected a relink and a restart"
+  rm -f "$T/up-resolv"
 
   CASE="up that fails"
   connected no
