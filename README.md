@@ -239,6 +239,12 @@ than disconnected — at shutdown, say — it never puts `/etc/resolv.conf` back
 and the VPN's nameservers are left in it with no tunnel to reach them.
 `f5-cli up` and `f5-cli down` spot the `#F5 Networks` file with no `svpn`
 running and relink resolved's stub; `f5-cli status` warns about it.
+Relinking is not always enough: systemd-resolved reads a `/etc/resolv.conf` it
+does not own as its global DNS servers, so if it started while svpn's file was
+still there it keeps the VPN's servers until it restarts. `up` and `down`
+restart it after relinking svpn's file, and whenever its global servers are
+the ones svpn last set (remembered in `~/.local/state/f5-cli/vpn-dns`) with no
+`svpn` running.
 
 The Docker and `/etc/resolv.conf` problems above are specific to the Linux
 client.

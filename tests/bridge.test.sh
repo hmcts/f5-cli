@@ -188,7 +188,24 @@ CLIENT
 #!/bin/sh
 [ "\$*" = "-x svpn" ] && [ -f "$T/tun0" ]
 PGREP
-  chmod +x "$T/upbin/ip" "$T/upbin/curl" "$T/upbin/f5vpn-ng" "$T/upbin/pgrep"
+  # resolved's global servers come from $T/global-dns; sudo logs, and runs only ln;
+  # pkill takes the fake tunnel down rather than the machine's real client.
+  cat >"$T/upbin/resolvectl" <<RESOLVECTL
+#!/bin/sh
+printf 'Global: %s\\n' "\$(cat "$T/global-dns" 2>/dev/null)"
+RESOLVECTL
+  cat >"$T/upbin/sudo" <<SUDO
+#!/bin/sh
+echo "\$*" >>"$T/sudo.log"
+[ "\$2" = ln ] && shift && exec "\$@"
+exit 0
+SUDO
+  cat >"$T/upbin/pkill" <<PKILL
+#!/bin/sh
+rm -f "$T/tun0"
+PKILL
+  chmod +x "$T/upbin/ip" "$T/upbin/curl" "$T/upbin/f5vpn-ng" "$T/upbin/pgrep" \
+    "$T/upbin/resolvectl" "$T/upbin/sudo" "$T/upbin/pkill"
   cat >"$T/vpn-resolv" <<'RESOLV'
 #F5 Networks Inc. :File modified by VPN process
 nameserver 10.11.75.4
@@ -234,6 +251,49 @@ RESOLV
   F5_RESOLV_CONF="$T/target" container "$T/bridge-up" up
   rc=$?
   [ "$rc" -eq 0 ] && grep -q 'has not set the VPN' "$T/out" && ok "$CASE warns" || no "expected exit 0 and a warning"
+
+  CASE="up remembers the VPN's DNS"
+  connected no
+  rm -f "$T/home/.local/state/f5-cli/vpn-dns"
+  F5_RESOLV_CONF="$T/target" container "$T/bridge-up" up
+  [ "$(cat "$T/home/.local/state/f5-cli/vpn-dns")" = " 10.11.75.4" ] \
+    && ok "$CASE for when svpn has gone" || no "expected the VPN's servers in vpn-dns"
+
+  CASE="status with resolved still on the VPN's DNS"
+  connected no
+  printf '%s\n' "$STUB" >"$T/stub-resolv"
+  ln -sf "$T/stub-resolv" "$T/up-resolv"
+  printf '10.11.75.4 168.63.129.16\n' >"$T/global-dns"
+  : >"$T/sudo.log"
+  F5_RESOLV_CONF="$T/target" container "$T/bridge-up" status
+  grep -q 'systemd-resolved still uses the VPN' "$T/out" && [ ! -s "$T/sudo.log" ] \
+    && ok "$CASE warns and changes nothing" || no "expected a warning and no sudo"
+
+  CASE="down with resolved still on the VPN's DNS"
+  : >"$T/sudo.log"
+  F5_RESOLV_CONF="$T/target" container "$T/bridge-up" down
+  rc=$?
+  [ "$rc" -eq 0 ] && grep -qx -- '-n systemctl restart systemd-resolved' "$T/sudo.log" \
+    && ok "$CASE restarts resolved" || no "expected a restart of systemd-resolved"
+
+  CASE="down with resolved on other DNS"
+  printf '8.8.8.8\n' >"$T/global-dns"
+  : >"$T/sudo.log"
+  F5_RESOLV_CONF="$T/target" container "$T/bridge-up" down
+  rc=$?
+  [ "$rc" -eq 0 ] && [ ! -s "$T/sudo.log" ] && ok "$CASE leaves resolved alone" || no "expected no sudo"
+  rm -f "$T/global-dns" "$T/up-resolv"
+
+  CASE="down after a crash"
+  connected no
+  cp "$T/vpn-resolv" "$T/up-resolv"
+  : >"$T/sudo.log"
+  F5_RESOLV_CONF="$T/target" container "$T/bridge-up" down
+  rc=$?
+  [ "$rc" -eq 0 ] && [ -L "$T/up-resolv" ] && grep -q -- '-n ln -sf' "$T/sudo.log" \
+    && grep -qx -- '-n systemctl restart systemd-resolved' "$T/sudo.log" \
+    && ok "$CASE relinks svpn's leftover file, then restarts resolved" || no "expected a relink and a restart"
+  rm -f "$T/up-resolv"
 
   CASE="up that fails"
   connected no
