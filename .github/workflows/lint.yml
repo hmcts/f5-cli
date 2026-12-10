@@ -14,6 +14,7 @@ jobs:
       - run: |
           systemd-analyze verify --user systemd/f5-cli.service || true
           systemd-analyze verify --user systemd/f5-cli-bridge.service || true
+          systemd-analyze verify --user systemd/f5-cli-check.service systemd/f5-cli-check.timer || true
       - name: bridge
         run: bash tests/bridge.test.sh
       # As `curl … install.sh | bash -s --` does, against this commit's tarball.

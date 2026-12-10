@@ -36,6 +36,8 @@ PURGE=0
 CONFIG_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/f5-cli
 UNIT_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 UNIT=f5-cli.service
+CHECK_UNIT=f5-cli-check.service
+CHECK_TIMER=f5-cli-check.timer
 AGENT_LABEL=net.hmcts.f5-cli
 AGENT=$HOME/Library/LaunchAgents/$AGENT_LABEL.plist
 AGENT_LOG=$HOME/Library/Logs/f5-cli.log
@@ -75,6 +77,11 @@ case $OS in
 esac
 
 uninstall() {
+  if [ -f "$UNIT_DIR/$CHECK_TIMER" ]; then
+    systemctl --user disable --now "$CHECK_TIMER" 2>/dev/null || true
+    rm -f "$UNIT_DIR/$CHECK_TIMER" "$UNIT_DIR/$CHECK_UNIT"
+    msg "removed $UNIT_DIR/$CHECK_TIMER"
+  fi
   if [ -f "$UNIT_DIR/$UNIT" ]; then
     systemctl --user disable --now "$UNIT" 2>/dev/null || true
     rm -f "$UNIT_DIR/$UNIT"
@@ -155,9 +162,12 @@ install_unit() {
   command -v systemctl >/dev/null || die "--autostart needs systemd"
   mkdir -p "$UNIT_DIR"
   sed "s|@BIN@|$BIN|g" "$SRC/systemd/$UNIT" >"$UNIT_DIR/$UNIT"
+  sed "s|@BIN@|$BIN|g" "$SRC/systemd/$CHECK_UNIT" >"$UNIT_DIR/$CHECK_UNIT"
+  cp "$SRC/systemd/$CHECK_TIMER" "$UNIT_DIR/$CHECK_TIMER"
   systemctl --user daemon-reload
   systemctl --user enable "$UNIT"
-  msg "installed and enabled $UNIT_DIR/$UNIT"
+  systemctl --user enable --now "$CHECK_TIMER"
+  msg "installed and enabled $UNIT_DIR/$UNIT, and $CHECK_TIMER to reconnect it if the tunnel drops"
   if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" = yes ]; then
     msg "lingering is on for $USER, so the VPN will connect at boot"
   else

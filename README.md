@@ -93,6 +93,16 @@ With `loginctl enable-linger` the user session — and the VPN — starts at boo
 instead of at login. If you disconnect with `f5-cli down` while the unit is
 active, `systemctl --user restart f5-cli` puts the two back in step.
 
+The tunnel sometimes drops on its own, and svpn leaves its DNS behind when it
+does, so nothing resolves until the next `up`. `--autostart` also installs
+`f5-cli-check.timer`, which every 15 minutes runs `f5-cli check` and restarts
+`f5-cli.service` if the tunnel has gone. After an `f5-cli down` it only puts
+DNS back, and leaves the VPN off until the next `up`.
+
+```sh
+journalctl --user -u f5-cli-check   # when it last had to reconnect
+```
+
 On macOS it installs a LaunchAgent,
 `~/Library/LaunchAgents/net.hmcts.f5-cli.plist`, which runs `f5-cli up` when
 you log in, with the same three-minute network wait and three tries a minute

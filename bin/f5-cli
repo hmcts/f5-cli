@@ -64,6 +64,8 @@ STATEDIR=${XDG_STATE_HOME:-$HOME/.local/state}/f5-cli
 SIDFILE=$STATEDIR/sid
 # The VPN's resolvers as svpn last set them, so they can be recognised once it has gone.
 VPN_DNS_FILE=$STATEDIR/vpn-dns
+# Left by `down` so `check` knows the VPN is meant to be off; `up` clears it.
+DOWN_FILE=$STATEDIR/down
 # F5_RESOLV_CONF is for the tests.
 RESOLV_CONF=${F5_RESOLV_CONF:-/etc/resolv.conf}
 
@@ -736,6 +738,7 @@ new_tunnel() {
 cmd_up() {
   local sid resource uri others i iface before n prev
   require_client
+  rm -f "$DOWN_FILE"
   iface=$(tunnel_iface) || iface=
   if [ -n "$iface" ] && [ "$(route_count "$iface")" -gt 5 ]; then
     msg "already connected ($(route_count "$iface") routes on $iface)"; return 0
@@ -832,8 +835,25 @@ cmd_down() {
     fi
   fi
   rm -f "$IFACE_FILE"
+  { mkdir -p "$STATEDIR" && : >"$DOWN_FILE"; } 2>/dev/null || true
   restore_resolv_conf
   msg "disconnected"
+}
+
+# Fails only when the VPN should be up and the tunnel has gone, which leaves
+# svpn's DNS in place and nothing resolving. f5-cli-check.timer restarts
+# f5-cli.service when it does.
+cmd_check() {
+  local iface
+  iface=$(tunnel_iface) && [ "$(route_count "$iface")" -gt 5 ] && return 0
+  # An up or down is under way.
+  lock -n || return 0
+  if [ -e "$DOWN_FILE" ]; then
+    restore_resolv_conf
+    return 0
+  fi
+  warn "the tunnel has dropped${iface:+ ($(route_count "$iface") route(s) on $iface)}"
+  return 1
 }
 
 cmd_status() {
@@ -1135,6 +1155,7 @@ usage: f5-cli <command>
   up        connect, refreshing the portal session headlessly if needed
   down      disconnect
   status    show the tunnel; exits non-zero when not connected
+  check     exit non-zero if the tunnel has dropped since the last 'up'
   session   check the portal session, refreshing it if needed
   version   print the version
   dns       print the resolver lines of /etc/resolv.conf (nothing on macOS)
@@ -1171,6 +1192,7 @@ case "${1:-help}" in
   up)                  take_lock; cmd_up ;;
   down)                take_lock; cmd_down ;;
   status)              cmd_status ;;
+  check)               exec 9>"$RUNDIR/lock"; cmd_check ;;
   login)               take_lock; cmd_login ;;
   session)             take_lock; cmd_session ;;
   version|--version)   echo "f5-cli $VERSION" ;;

@@ -1,0 +1,8 @@
+[Unit]
+Description=Reconnect the F5 VPN (f5-cli) if its tunnel has dropped
+
+[Service]
+Type=oneshot
+# Restarting f5-cli.service runs `down`, which puts DNS back, then `up`, and
+# keeps the client in that unit rather than this one.
+ExecStart=/bin/sh -c '@BIN@ check || exec systemctl --user restart f5-cli.service'
