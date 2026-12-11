@@ -83,7 +83,7 @@ rc=$?
 
 # ── with the bridge ──────────────────────────────────────────────────────────
 
-env HOME="$T/home" F5_CLI_CONFIG=/dev/null F5_IN_CONTAINER=0 F5_BRIDGE_FILE="$T/bridge" \
+env HOME="$T/home" F5_CLI_CONFIG=/dev/null F5_CLI_SERVICE= F5_IN_CONTAINER=0 F5_BRIDGE_FILE="$T/bridge" \
   F5_RESOLV_CONF="$T/host-resolv" /bin/bash "$F5" bridge serve 2>"$T/server.log" &
 SERVERS=$!
 wait_for "$PORT" || { echo "the bridge never started:"; cat "$T/server.log"; exit 1; }
@@ -144,7 +144,7 @@ RESOLV
   grep -E '^(nameserver|search)' "$T/host-resolv-file" >"$T/expected"
 
   CASE="dns on the host"
-  env HOME="$T/home" F5_CLI_CONFIG=/dev/null F5_IN_CONTAINER=0 F5_RESOLV_CONF="$T/host-resolv" \
+  env HOME="$T/home" F5_CLI_CONFIG=/dev/null F5_CLI_SERVICE= F5_IN_CONTAINER=0 F5_RESOLV_CONF="$T/host-resolv" \
     /bin/bash "$F5" dns >"$T/out" 2>&1
   rc=$?
   [ "$rc" -eq 0 ] && cmp -s "$T/out" "$T/expected" && ok "$CASE prints the resolver lines" || no "expected the resolver lines"
@@ -214,7 +214,7 @@ RESOLV
   grep -E '^(nameserver|search)' "$T/vpn-resolv" >"$T/vpn-expected"
   UPORT=$(free_port)
   printf 'PORT=%s\nTOKEN=%s\n' "$UPORT" right-token >"$T/bridge-up"
-  env HOME="$T/home" F5_CLI_CONFIG=/dev/null F5_IN_CONTAINER=0 F5_BRIDGE_FILE="$T/bridge-up" \
+  env HOME="$T/home" F5_CLI_CONFIG=/dev/null F5_CLI_SERVICE= F5_IN_CONTAINER=0 F5_BRIDGE_FILE="$T/bridge-up" \
     F5_RESOLV_CONF="$T/up-resolv" F5_CLIENT="$T/upbin/f5vpn-ng" F5_PORTAL=localhost F5_RESOURCE=/Common/fake F5_CLI_DNS_WAIT=3 \
     XDG_RUNTIME_DIR="$T/run" XDG_STATE_HOME="$T/home/.local/state" PATH="$T/upbin:$PATH" \
     /bin/bash "$F5" bridge serve 2>"$T/server-up.log" &

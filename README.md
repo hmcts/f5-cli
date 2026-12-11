@@ -84,14 +84,19 @@ stops. It waits up to three minutes for the network, and tries three times, a
 minute apart, before giving up — if it does, the Entra sign-in has probably
 lapsed and needs `f5-cli login`.
 
+The unit keeps running to watch the tunnel. The tunnel sometimes drops on its
+own, and svpn leaves its DNS behind when it does, so nothing resolves; once the
+tunnel has been gone for 30 seconds the unit runs `down`, which puts DNS back,
+and then `up`. `f5-cli down` stops the unit, so the VPN stays down, and
+`f5-cli up` starts it again.
+
 ```sh
 systemctl --user restart f5-cli   # reconnect
 journalctl --user -u f5-cli       # what happened
 ```
 
 With `loginctl enable-linger` the user session — and the VPN — starts at boot
-instead of at login. If you disconnect with `f5-cli down` while the unit is
-active, `systemctl --user restart f5-cli` puts the two back in step.
+instead of at login.
 
 On macOS it installs a LaunchAgent,
 `~/Library/LaunchAgents/net.hmcts.f5-cli.plist`, which runs `f5-cli up` when

@@ -66,6 +66,13 @@ SIDFILE=$STATEDIR/sid
 VPN_DNS_FILE=$STATEDIR/vpn-dns
 # F5_RESOLV_CONF is for the tests.
 RESOLV_CONF=${F5_RESOLV_CONF:-/etc/resolv.conf}
+# The systemd user unit that `install.sh --autostart` installs; empty for the tests.
+SERVICE=${F5_CLI_SERVICE-f5-cli.service}
+# Seconds between `watch`'s looks at the tunnel, how long it may be gone before
+# `watch` reconnects, and how long each of its `up`s may take.
+WATCH_INTERVAL=${F5_CLI_WATCH_INTERVAL:-5}
+WATCH_GRACE=${F5_CLI_WATCH_GRACE:-30}
+WATCH_UP_TIMEOUT=${F5_CLI_WATCH_UP_TIMEOUT:-420}
 
 # On Linux one binary, f5vpn-ng, handles both f5-vpn:// and f5-epi://. On
 # macOS they are two apps, and both are driven through LaunchServices.
@@ -737,7 +744,7 @@ cmd_up() {
   local sid resource uri others i iface before n prev
   require_client
   iface=$(tunnel_iface) || iface=
-  if [ -n "$iface" ] && [ "$(route_count "$iface")" -gt 5 ]; then
+  if connected; then
     msg "already connected ($(route_count "$iface") routes on $iface)"; return 0
   fi
   if [ -n "$iface" ] || { [ "$OS" = Darwin ] && pgrep -x svpn >/dev/null; }; then
@@ -834,6 +841,62 @@ cmd_down() {
   rm -f "$IFACE_FILE"
   restore_resolv_conf
   msg "disconnected"
+}
+
+# Whether the tunnel is up with its routes, as svpn leaves it once connected.
+connected() {
+  local iface
+  iface=$(tunnel_iface) && [ "$(route_count "$iface")" -gt 5 ]
+}
+
+# Connects, then reconnects whenever the tunnel has been gone for WATCH_GRACE
+# seconds: svpn rides out short outages on its own, but after a longer one it
+# leaves its DNS behind and nothing resolves until the next `up`. f5-cli.service
+# runs it, and it exits only when an `up` fails, which Restart= and the unit's
+# start limit then deal with.
+cmd_watch() {
+  local self up=0 gone=0
+  self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+  while :; do
+    if connected && pgrep -x svpn >/dev/null; then
+      up=1 gone=0
+    elif [ "$up" = 0 ] || [ "$gone" -ge "$WATCH_GRACE" ]; then
+      if [ "$up" = 1 ]; then
+        warn "the tunnel has dropped — reconnecting"
+        "$self" down || true
+      fi
+      with_timeout "$WATCH_UP_TIMEOUT" "$self" up || return 1
+      up=1 gone=0
+    else
+      gone=$((gone + WATCH_INTERVAL))
+    fi
+    sleep "$WATCH_INTERVAL"
+  done
+}
+
+# Whether $SERVICE is installed here, and we are not running inside it.
+have_service() {
+  [ "$OS" = Linux ] && [ -n "$SERVICE" ] && [ -z "${F5_CLI_UNIT:-}" ] || return 1
+  command -v systemctl >/dev/null || return 1
+  [ "$(systemctl --user show -p LoadState --value "$SERVICE" 2>/dev/null)" = loaded ]
+}
+
+# A `down` stops $SERVICE too, cancelling any reconnect it has under way or
+# pending, so that the VPN stays down.
+stop_service() {
+  have_service || return 0
+  systemctl --user stop --no-block "$SERVICE" 2>/dev/null || true
+}
+
+# After an `up`, an enabled $SERVICE that isn't running is started, so the
+# tunnel is watched again. Its own `up` finds it connected.
+start_service() {
+  have_service || return 0
+  systemctl --user is-enabled --quiet "$SERVICE" 2>/dev/null || return 0
+  systemctl --user is-active --quiet "$SERVICE" 2>/dev/null && return 0
+  systemctl --user reset-failed "$SERVICE" 2>/dev/null || true
+  systemctl --user start --no-block "$SERVICE" 2>/dev/null \
+    && msg "started $SERVICE to reconnect if the tunnel drops" || true
 }
 
 cmd_status() {
@@ -1138,6 +1201,7 @@ usage: f5-cli <command>
   session   check the portal session, refreshing it if needed
   version   print the version
   dns       print the resolver lines of /etc/resolv.conf (nothing on macOS)
+  watch     connect, and reconnect whenever the tunnel drops (f5-cli.service runs it)
 
   bridge status   whether the bridge for containers answers
   bridge serve    run the bridge (install.sh --bridge does this for you)
@@ -1145,6 +1209,9 @@ usage: f5-cli <command>
 In a container, status, up, down, login, session and dns run on the host
 through its bridge — see 'install.sh --bridge'. After an up or down there, the
 container copies the host's DNS when it shares the host's network.
+
+With f5-cli.service enabled ('install.sh --autostart'), up starts it and down
+stops it; it reconnects the VPN whenever the tunnel drops.
 
 portal: $PORTAL   config: $CONFIG
 EOF
@@ -1168,8 +1235,9 @@ if in_container; then
 fi
 
 case "${1:-help}" in
-  up)                  take_lock; cmd_up ;;
-  down)                take_lock; cmd_down ;;
+  up)                  take_lock; cmd_up; start_service ;;
+  down)                stop_service; take_lock; cmd_down ;;
+  watch)               cmd_watch ;;
   status)              cmd_status ;;
   login)               take_lock; cmd_login ;;
   session)             take_lock; cmd_session ;;
