@@ -16,6 +16,8 @@ jobs:
           systemd-analyze verify --user systemd/f5-cli-bridge.service || true
       - name: bridge
         run: bash tests/bridge.test.sh
+      - name: update
+        run: bash tests/update.test.sh
       # As `curl … install.sh | bash -s --` does, against this commit's tarball.
       - name: install through a pipe
         env:
@@ -30,12 +32,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # /bin/bash is 3.2 on macOS; the script must parse and run under it.
-      - run: /bin/bash -n bin/f5-cli && /bin/bash -n install.sh && /bin/bash -n tests/bridge.test.sh
+      - run: /bin/bash -n bin/f5-cli && /bin/bash -n install.sh && /bin/bash -n tests/bridge.test.sh && /bin/bash -n tests/update.test.sh
       - run: /bin/bash bin/f5-cli version && /bin/bash bin/f5-cli help
       - run: plutil -lint launchd/f5-cli.plist launchd/f5-cli-bridge.plist
       # The bridge's server runs on macOS's own python3 (3.9 with the Command Line Tools).
       - name: bridge
         run: /bin/bash tests/bridge.test.sh
+      - name: update
+        run: /bin/bash tests/update.test.sh
       - name: install through a pipe
         env:
           F5_CLI_REF: ${{ github.event.pull_request.head.sha || github.sha }}
