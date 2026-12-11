@@ -23,3 +23,7 @@ F5_PORTAL=portal.platform.hmcts.net
 
 # macOS only: the endpoint inspector, a separate app there.
 #F5_EPI=/Applications/F5 Endpoint Inspector.app
+
+# Set to 0 to stop f5-cli installing new releases by itself, once a day, from
+# `up` and from f5-cli.service. `f5-cli update` still works.
+#F5_AUTO_UPDATE=1

@@ -15,7 +15,8 @@
 # Written for bash 3.2, so it runs on the /bin/bash macOS ships.
 set -euo pipefail
 
-VERSION=0.3.0
+# Set by each release, and by install.sh from a checkout.
+VERSION=dev
 CONFIG=${F5_CLI_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/f5-cli/config}
 OS=$(uname -s)
 
@@ -41,7 +42,7 @@ load_config() {
   while IFS='=' read -r key value; do
     key=${key//[[:space:]]/}
     case $key in
-      F5_PORTAL|F5_RESOURCE|F5_BROWSER|F5_BROWSER_PROFILE|F5_CLIENT|F5_EPI|F5_CLI_NETWORK_WAIT) ;;
+      F5_PORTAL|F5_RESOURCE|F5_BROWSER|F5_BROWSER_PROFILE|F5_CLIENT|F5_EPI|F5_CLI_NETWORK_WAIT|F5_AUTO_UPDATE) ;;
       *) continue ;;
     esac
     [ -z "${!key:-}" ] || continue
@@ -64,6 +65,11 @@ STATEDIR=${XDG_STATE_HOME:-$HOME/.local/state}/f5-cli
 SIDFILE=$STATEDIR/sid
 # The VPN's resolvers as svpn last set them, so they can be recognised once it has gone.
 VPN_DNS_FILE=$STATEDIR/vpn-dns
+# Where releases are published; F5_CLI_RELEASES is for the tests.
+RELEASES=${F5_CLI_RELEASES:-https://github.com/hmcts/f5-cli/releases}
+AUTO_UPDATE=${F5_AUTO_UPDATE:-1}
+# Touched at each daily look for a new release.
+UPDATE_STAMP=$STATEDIR/update-check
 # F5_RESOLV_CONF is for the tests.
 RESOLV_CONF=${F5_RESOLV_CONF:-/etc/resolv.conf}
 # The systemd user unit that `install.sh --autostart` installs; empty for the tests.
@@ -855,23 +861,114 @@ connected() {
 # runs it, and it exits only when an `up` fails, which Restart= and the unit's
 # start limit then deal with.
 cmd_watch() {
-  local self up=0 gone=0
+  local self up=0 gone=0 look=0
   self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
   while :; do
     if connected && pgrep -x svpn >/dev/null; then
       up=1 gone=0
+      if [ "$SECONDS" -ge "$look" ]; then
+        look=$((SECONDS + 3600))
+        auto_update && exec "$self" watch
+      fi
     elif [ "$up" = 0 ] || [ "$gone" -ge "$WATCH_GRACE" ]; then
       if [ "$up" = 1 ]; then
         warn "the tunnel has dropped — reconnecting"
-        "$self" down || true
+        F5_AUTO_UPDATE=0 "$self" down || true
       fi
-      with_timeout "$WATCH_UP_TIMEOUT" "$self" up || return 1
+      with_timeout "$WATCH_UP_TIMEOUT" env F5_AUTO_UPDATE=0 "$self" up || return 1
       up=1 gone=0
     else
       gone=$((gone + WATCH_INTERVAL))
     fi
     sleep "$WATCH_INTERVAL"
   done
+}
+
+# --- updates ------------------------------------------------------------------
+#
+# Each release is a tag, vX.Y.Z, with f5-cli.tar.gz (what install.sh needs) and
+# SHA256SUMS. `update` installs the latest over this copy with that release's
+# own `install.sh --update`, which also refreshes the units already installed.
+
+# Only releases update themselves: not "dev", nor a checkout's git describe.
+is_release() { [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; }
+
+# Whether release $1 is newer than release $2.
+newer() {
+  local a b i
+  IFS=. read -r -a a <<<"$1"
+  IFS=. read -r -a b <<<"$2"
+  for i in 0 1 2; do
+    [ "${a[i]}" -gt "${b[i]}" ] && return 0
+    [ "${a[i]}" -lt "${b[i]}" ] && return 1
+  done
+  return 1
+}
+
+# GitHub answers releases/latest with a redirect to the tag's page.
+latest_release() {
+  local url
+  url=$(curl -fsSI -o /dev/null -w '%{redirect_url}' --max-time 20 "$RELEASES/latest") || return 1
+  url=${url##*/tag/v}
+  is_release "$url" || return 1
+  printf '%s' "$url"
+}
+
+sha256() {
+  if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | awk '{print $1}'
+}
+
+real_path() { python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
+
+# Installs the latest release over this copy. Run in a subshell, and to the
+# left of || so without set -e: it dies on any failure, and exits 3 when there
+# is nothing newer. $1 is "auto" for the daily look, which says nothing unless
+# it updates, and counts only once it has reached the releases page.
+update_to_latest() {
+  # Not local: the EXIT trap that removes it runs after this has returned.
+  local self latest want
+  self=$(real_path "$0") && [ -n "$self" ] || die "could not find where f5-cli is installed"
+  [ -e "$(dirname "$self")/../.git" ] && die "$self is in a git checkout — update it with git pull"
+  if ! latest=$(latest_release); then
+    [ "${1:-}" = auto ] && exit 1
+    die "could not find the latest release at $RELEASES"
+  fi
+  [ "${1:-}" = auto ] && { mkdir -p "$STATEDIR" && touch "$UPDATE_STAMP"; } 2>/dev/null
+  if is_release "$VERSION" && ! newer "$latest" "$VERSION"; then
+    [ "${1:-}" = auto ] || msg "f5-cli $VERSION is the latest"
+    exit 3
+  fi
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  msg "updating f5-cli $VERSION to $latest"
+  if ! curl -fsSL --max-time 120 -o "$tmp/f5-cli.tar.gz" "$RELEASES/download/v$latest/f5-cli.tar.gz" \
+    || ! curl -fsSL --max-time 30 -o "$tmp/SHA256SUMS" "$RELEASES/download/v$latest/SHA256SUMS"; then
+    die "could not download release $latest"
+  fi
+  want=$(awk '$2 == "f5-cli.tar.gz" {print $1}' "$tmp/SHA256SUMS")
+  [ -n "$want" ] && [ "$want" = "$(sha256 "$tmp/f5-cli.tar.gz")" ] \
+    || die "f5-cli.tar.gz does not match SHA256SUMS for $latest — not updating"
+  if ! mkdir "$tmp/src" || ! tar -xzf "$tmp/f5-cli.tar.gz" -C "$tmp/src" --strip-components=1; then
+    die "could not unpack release $latest"
+  fi
+  bash "$tmp/src/install.sh" --prefix "$(dirname "$(dirname "$self")")" --update </dev/null >&2 \
+    || die "the $latest installer failed"
+  msg "updated to $latest"
+}
+
+cmd_update() {
+  local rc=0
+  ( update_to_latest ) || rc=$?
+  [ "$rc" = 3 ] && return 0
+  return "$rc"
+}
+
+# Once a day at most, unless F5_AUTO_UPDATE=0. Succeeds only when it updated,
+# so the caller can carry on as the new version.
+auto_update() {
+  [ "$AUTO_UPDATE" = 1 ] && is_release "$VERSION" || return 1
+  [ -z "$(find "$UPDATE_STAMP" -mmin -1440 2>/dev/null)" ] || return 1
+  ( update_to_latest auto )
 }
 
 # Whether $SERVICE is installed here, and we are not running inside it.
@@ -1181,7 +1278,12 @@ fcntl.flock(9, fcntl.LOCK_EX | (fcntl.LOCK_NB if "-n" in sys.argv[1:] else 0))
   fi
 }
 
+# An `up` that has updated itself execs the new version holding the lock.
 take_lock() {
+  if [ -n "${F5_CLI_LOCKED:-}" ]; then
+    unset F5_CLI_LOCKED
+    return 0
+  fi
   exec 9>"$RUNDIR/lock"
   lock -n && return 0
   msg "another f5-cli is running — waiting for it to finish"
@@ -1202,6 +1304,7 @@ usage: f5-cli <command>
   version   print the version
   dns       print the resolver lines of /etc/resolv.conf (nothing on macOS)
   watch     connect, and reconnect whenever the tunnel drops (f5-cli.service runs it)
+  update    install the latest release (up and watch do so daily; F5_AUTO_UPDATE=0 stops that)
 
   bridge status   whether the bridge for containers answers
   bridge serve    run the bridge (install.sh --bridge does this for you)
@@ -1227,6 +1330,7 @@ if in_container; then
       [ "$rc" = 0 ] && sync_dns
       exit "$rc"
       ;;
+    update) die "update f5-cli on the host; a container's copy is yours to replace" ;;
     bridge)
       [ "${2:-}" = status ] || die "in a container, only 'f5-cli bridge status' — the bridge itself runs on the host"
       cmd_bridge_status; exit
@@ -1235,13 +1339,18 @@ if in_container; then
 fi
 
 case "${1:-help}" in
-  up)                  take_lock; cmd_up; start_service ;;
+  up)
+    take_lock
+    auto_update && F5_CLI_LOCKED=1 exec "$0" up
+    cmd_up; start_service
+    ;;
   down)                stop_service; take_lock; cmd_down ;;
   watch)               cmd_watch ;;
   status)              cmd_status ;;
   login)               take_lock; cmd_login ;;
   session)             take_lock; cmd_session ;;
   version|--version)   echo "f5-cli $VERSION" ;;
+  update)              cmd_update ;;
   dns)                 cmd_dns ;;
   bridge)
     case "${2:-}" in

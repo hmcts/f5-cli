@@ -48,7 +48,7 @@ cd f5-cli
 ./install.sh --bridge      # ...and lets a container on this machine drive it
 ```
 
-Or without cloning, the same options after `--`:
+Or install the latest release without cloning, with the same options after `--`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hmcts/f5-cli/master/install.sh | bash -s -- --bridge
@@ -58,6 +58,23 @@ curl -fsSL https://raw.githubusercontent.com/hmcts/f5-cli/master/install.sh | ba
 `--prefix DIR` installs somewhere other than `~/.local`.
 `./install.sh --uninstall` removes it; add `--purge` to also delete the browser
 profile, saved session and config.
+
+### Updates
+
+Every merge that changes what gets installed becomes a release on the
+[releases page](https://github.com/hmcts/f5-cli/releases), with the `f5-cli`
+script, `f5-cli.tar.gz` (what `install.sh` needs) and their `SHA256SUMS`.
+
+`f5-cli update` installs the latest release over your copy and refreshes the
+units or LaunchAgents you already have, enabling nothing new. An installed
+release also does this by itself once a day, from `up` and from the running
+`f5-cli.service`; set `F5_AUTO_UPDATE=0` in the config to stop that. A change to
+`f5-cli.service` itself takes effect when the unit next restarts. A copy
+installed from a git checkout reports a `git describe` version and never
+updates itself, but `f5-cli update` turns it into a release.
+
+Releases bump the patch version. Label a PR `release:minor` or `release:major`
+to bump those instead.
 
 ## Usage
 
