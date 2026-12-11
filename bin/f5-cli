@@ -861,12 +861,15 @@ connected() {
 # runs it, and it exits only when an `up` fails, which Restart= and the unit's
 # start limit then deal with.
 cmd_watch() {
-  local self up=0 gone=0
+  local self up=0 gone=0 look=0
   self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
   while :; do
     if connected && pgrep -x svpn >/dev/null; then
       up=1 gone=0
-      auto_update && exec "$self" watch
+      if [ "$SECONDS" -ge "$look" ]; then
+        look=$((SECONDS + 3600))
+        auto_update && exec "$self" watch
+      fi
     elif [ "$up" = 0 ] || [ "$gone" -ge "$WATCH_GRACE" ]; then
       if [ "$up" = 1 ]; then
         warn "the tunnel has dropped — reconnecting"
@@ -917,15 +920,20 @@ sha256() {
 
 real_path() { python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
 
-# Installs the latest release over this copy. Run in a subshell: it dies on
-# any failure, and exits 3 when there is nothing newer. $1 is "auto" for the
-# daily look, which says nothing unless it updates.
+# Installs the latest release over this copy. Run in a subshell, and to the
+# left of || so without set -e: it dies on any failure, and exits 3 when there
+# is nothing newer. $1 is "auto" for the daily look, which says nothing unless
+# it updates, and counts only once it has reached the releases page.
 update_to_latest() {
   # Not local: the EXIT trap that removes it runs after this has returned.
   local self latest want
-  self=$(real_path "$0")
+  self=$(real_path "$0") && [ -n "$self" ] || die "could not find where f5-cli is installed"
   [ -e "$(dirname "$self")/../.git" ] && die "$self is in a git checkout — update it with git pull"
-  latest=$(latest_release) || die "could not find the latest release at $RELEASES"
+  if ! latest=$(latest_release); then
+    [ "${1:-}" = auto ] && exit 1
+    die "could not find the latest release at $RELEASES"
+  fi
+  [ "${1:-}" = auto ] && { mkdir -p "$STATEDIR" && touch "$UPDATE_STAMP"; } 2>/dev/null
   if is_release "$VERSION" && ! newer "$latest" "$VERSION"; then
     [ "${1:-}" = auto ] || msg "f5-cli $VERSION is the latest"
     exit 3
@@ -940,8 +948,9 @@ update_to_latest() {
   want=$(awk '$2 == "f5-cli.tar.gz" {print $1}' "$tmp/SHA256SUMS")
   [ -n "$want" ] && [ "$want" = "$(sha256 "$tmp/f5-cli.tar.gz")" ] \
     || die "f5-cli.tar.gz does not match SHA256SUMS for $latest — not updating"
-  mkdir "$tmp/src"
-  tar -xzf "$tmp/f5-cli.tar.gz" -C "$tmp/src" --strip-components=1
+  if ! mkdir "$tmp/src" || ! tar -xzf "$tmp/f5-cli.tar.gz" -C "$tmp/src" --strip-components=1; then
+    die "could not unpack release $latest"
+  fi
   bash "$tmp/src/install.sh" --prefix "$(dirname "$(dirname "$self")")" --update </dev/null >&2 \
     || die "the $latest installer failed"
   msg "updated to $latest"
@@ -959,7 +968,6 @@ cmd_update() {
 auto_update() {
   [ "$AUTO_UPDATE" = 1 ] && is_release "$VERSION" || return 1
   [ -z "$(find "$UPDATE_STAMP" -mmin -1440 2>/dev/null)" ] || return 1
-  { mkdir -p "$STATEDIR" && touch "$UPDATE_STAMP"; } 2>/dev/null || return 1
   ( update_to_latest auto )
 }
 
@@ -1270,7 +1278,12 @@ fcntl.flock(9, fcntl.LOCK_EX | (fcntl.LOCK_NB if "-n" in sys.argv[1:] else 0))
   fi
 }
 
+# An `up` that has updated itself execs the new version holding the lock.
 take_lock() {
+  if [ -n "${F5_CLI_LOCKED:-}" ]; then
+    unset F5_CLI_LOCKED
+    return 0
+  fi
   exec 9>"$RUNDIR/lock"
   lock -n && return 0
   msg "another f5-cli is running — waiting for it to finish"
@@ -1328,7 +1341,7 @@ fi
 case "${1:-help}" in
   up)
     take_lock
-    auto_update && exec "$0" up
+    auto_update && F5_CLI_LOCKED=1 exec "$0" up
     cmd_up; start_service
     ;;
   down)                stop_service; take_lock; cmd_down ;;

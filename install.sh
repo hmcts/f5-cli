@@ -20,13 +20,14 @@ set -euo pipefail
 if [[ -z "${BASH_SOURCE[0]:-}" ]]; then
   TMP=$(mktemp -d)
   trap 'rm -rf "$TMP"' EXIT
+  fetch() { curl --proto '=https' -fsSL "$1" | tar -xz -C "$TMP" --strip-components=1; }
   if [ -n "${F5_CLI_REF:-}" ]; then
     URL=https://github.com/hmcts/f5-cli/archive/$F5_CLI_REF.tar.gz
+    fetch "$URL"
   else
     URL=https://github.com/hmcts/f5-cli/releases/latest/download/f5-cli.tar.gz
-  fi
-  curl --proto '=https' -fsSL "$URL" | tar -xz -C "$TMP" --strip-components=1 \
-    || { echo "install.sh: could not download f5-cli from $URL" >&2; exit 1; }
+    fetch "$URL" 2>/dev/null || { URL=https://github.com/hmcts/f5-cli/archive/master.tar.gz; fetch "$URL"; }
+  fi || { echo "install.sh: could not download f5-cli from $URL" >&2; exit 1; }
   bash "$TMP/install.sh" "$@" </dev/null
   exit
 fi
@@ -160,11 +161,12 @@ check_deps() {
   warn "no Chromium-family browser found — install Google Chrome or Chromium, or set F5_BROWSER in the config"
 }
 
-# The release's version, or for a checkout what git says it is.
+# The release's version, or for a checkout what git says it is, never a bare
+# X.Y.Z even on a tag, so that a checkout's install does not update itself.
 version_of_source() {
   local v
   v=$(sed -n 's/^VERSION=//p' "$SRC/bin/f5-cli")
-  if [ "$v" = dev ] && [ -e "$SRC/.git" ] && v=$(git -C "$SRC" describe --tags --always --dirty 2>/dev/null); then
+  if [ "$v" = dev ] && [ -e "$SRC/.git" ] && v=$(git -C "$SRC" describe --tags --long --always --dirty 2>/dev/null); then
     v=${v#v}
   fi
   printf '%s' "${v:-dev}"
@@ -174,20 +176,37 @@ version_of_source() {
 # keeps the copy it started with.
 install_bin() {
   mkdir -p "$(dirname "$BIN")"
-  sed "s/^VERSION=dev\$/VERSION=$(version_of_source)/" "$SRC/bin/f5-cli" >"$BIN.new"
-  chmod 755 "$BIN.new"
-  mv -f "$BIN.new" "$BIN"
+  sed "s/^VERSION=dev\$/VERSION=$(version_of_source)/" "$SRC/bin/f5-cli" >"$BIN.new.$$"
+  chmod 755 "$BIN.new.$$"
+  mv -f "$BIN.new.$$" "$BIN"
   msg "installed $BIN ($(sed -n 's/^VERSION=//p' "$BIN"))"
 }
 
-# Writes systemd/$1 into the unit directory; succeeds if that changed it.
-render_unit() {
-  local changed=1
-  mkdir -p "$UNIT_DIR"
-  sed "s|@BIN@|$BIN|g" "$SRC/systemd/$1" >"$UNIT_DIR/$1.new"
-  cmp -s "$UNIT_DIR/$1.new" "$UNIT_DIR/$1" && changed=0
-  mv "$UNIT_DIR/$1.new" "$UNIT_DIR/$1"
-  return "$changed"
+# Writes $3 to $2 from template $1 with @BIN@, @LOG@ and @LABEL@ filled in;
+# succeeds if that changed it.
+render() {
+  local new=$2.new.$$ same=0
+  mkdir -p "$(dirname "$2")"
+  sed -e "s|@BIN@|$BIN|g" -e "s|@LOG@|${3:-}|g" -e "s|@LABEL@|${4:-}|g" "$1" >"$new"
+  cmp -s "$new" "$2" && same=1
+  mv -f "$new" "$2"
+  [ "$same" = 0 ]
+}
+
+render_unit() { render "$SRC/systemd/$1" "$UNIT_DIR/$1"; }
+render_agent() { render "$SRC/launchd/f5-cli.plist" "$AGENT" "$AGENT_LOG" "$AGENT_LABEL"; }
+render_bridge_agent() { render "$SRC/launchd/f5-cli-bridge.plist" "$BRIDGE_AGENT" "$BRIDGE_LOG" "$BRIDGE_LABEL"; }
+
+# bootout returns before the job is gone, and bootstrapping it again before
+# then fails with "Bootstrap failed: 5".
+reload_agent() {
+  local i
+  launchctl bootout "gui/$(id -u)/$1" 2>/dev/null || true
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    launchctl print "gui/$(id -u)/$1" >/dev/null 2>&1 || break
+    sleep 0.5
+  done
+  launchctl bootstrap "gui/$(id -u)" "$2"
 }
 
 install_unit() {
@@ -210,9 +229,8 @@ install_unit() {
 # Like the systemd unit, the agent is enabled rather than started: it runs at
 # the next login, or now with the launchctl bootstrap command printed below.
 install_agent() {
-  mkdir -p "$(dirname "$AGENT")" "$(dirname "$AGENT_LOG")"
-  sed -e "s|@BIN@|$BIN|g" -e "s|@LOG@|$AGENT_LOG|g" -e "s|@LABEL@|$AGENT_LABEL|g" \
-    "$SRC/launchd/f5-cli.plist" >"$AGENT"
+  mkdir -p "$(dirname "$AGENT_LOG")"
+  render_agent || true
   plutil -lint "$AGENT" >/dev/null || die "generated $AGENT does not parse"
   msg "installed $AGENT — the VPN will connect when you log in"
   msg "to connect now through it: launchctl bootstrap gui/$(id -u) $AGENT"
@@ -240,19 +258,10 @@ install_bridge_unit() {
 }
 
 install_bridge_agent() {
-  mkdir -p "$(dirname "$BRIDGE_AGENT")" "$(dirname "$BRIDGE_LOG")"
-  sed -e "s|@BIN@|$BIN|g" -e "s|@LOG@|$BRIDGE_LOG|g" -e "s|@LABEL@|$BRIDGE_LABEL|g" \
-    "$SRC/launchd/f5-cli-bridge.plist" >"$BRIDGE_AGENT"
+  mkdir -p "$(dirname "$BRIDGE_LOG")"
+  render_bridge_agent || true
   plutil -lint "$BRIDGE_AGENT" >/dev/null || die "generated $BRIDGE_AGENT does not parse"
-  local i
-  launchctl bootout "gui/$(id -u)/$BRIDGE_LABEL" 2>/dev/null || true
-  # bootout returns before the job is gone, and bootstrapping it again before
-  # then fails with "Bootstrap failed: 5".
-  for i in 1 2 3 4 5 6 7 8 9 10; do
-    launchctl print "gui/$(id -u)/$BRIDGE_LABEL" >/dev/null 2>&1 || break
-    sleep 0.5
-  done
-  launchctl bootstrap "gui/$(id -u)" "$BRIDGE_AGENT" || die "launchctl could not load $BRIDGE_AGENT"
+  reload_agent "$BRIDGE_LABEL" "$BRIDGE_AGENT" || die "launchctl could not load $BRIDGE_AGENT"
   msg "installed and started $BRIDGE_AGENT (log: $BRIDGE_LOG)"
 }
 
@@ -270,8 +279,8 @@ install_bridge() {
 }
 
 # What --update refreshes: only what is already installed, and the VPN's own
-# unit only takes effect at its next restart, which reconnects. The bridge
-# leaves the client alone when it restarts, so it is restarted now.
+# unit or agent only takes effect at its next start, which reconnects. The
+# bridge leaves the client alone when it restarts, so it is restarted now.
 update_installed() {
   if [ -f "$UNIT_DIR/$UNIT" ] || [ -f "$UNIT_DIR/$BRIDGE_UNIT" ]; then
     local unit_changed=0 bridge_changed=0
@@ -285,13 +294,12 @@ update_installed() {
       systemctl --user restart "$BRIDGE_UNIT" && msg "restarted $BRIDGE_UNIT"
     fi
   fi
-  if [ -f "$AGENT" ]; then
-    sed -e "s|@BIN@|$BIN|g" -e "s|@LOG@|$AGENT_LOG|g" -e "s|@LABEL@|$AGENT_LABEL|g" \
-      "$SRC/launchd/f5-cli.plist" >"$AGENT"
+  if [ "$OS" = Darwin ] && [ -f "$AGENT" ] && render_agent; then
+    msg "$AGENT has changed; it applies at your next login"
   fi
-  if [ -f "$BRIDGE_AGENT" ]; then
-    sed -e "s|@BIN@|$BIN|g" -e "s|@LOG@|$BRIDGE_LOG|g" -e "s|@LABEL@|$BRIDGE_LABEL|g" \
-      "$SRC/launchd/f5-cli-bridge.plist" >"$BRIDGE_AGENT"
+  if [ "$OS" = Darwin ] && [ -f "$BRIDGE_AGENT" ] && render_bridge_agent \
+    && launchctl print "gui/$(id -u)/$BRIDGE_LABEL" >/dev/null 2>&1; then
+    reload_agent "$BRIDGE_LABEL" "$BRIDGE_AGENT" && msg "restarted $BRIDGE_AGENT"
   fi
 }
 

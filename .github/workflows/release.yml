@@ -35,7 +35,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Releases before tags were 0.3.0 and earlier.
           last=$(git tag -l 'v*' --sort=-v:refname | head -n 1)
           last=${last#v}
           IFS=. read -r major minor patch <<<"${last:-0.3.0}"

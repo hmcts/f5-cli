@@ -114,6 +114,20 @@ grep -qx "ExecStart=$T/prefix/bin/f5-cli watch" "$unit" && ok "$CASE refreshes t
 [ ! -e "$T/home/.config/systemd/user/f5-cli-bridge.service" ] && ! grep -q enable "$T/systemctl.log" \
   && ok "$CASE enables and installs nothing new" || no "expected no new unit and no enable"
 
+CASE="update with the unit unchanged"
+release 1.2.1
+latest 1.2.1
+: >"$T/systemctl.log"
+printf '#!/bin/sh\nprintf "systemctl %%s\\n" "$*" >>"%s/systemctl.log"\ncase "$*" in *is-active*) exit 0 ;; esac\nexit 1\n' "$T" >"$T/fakebin/systemctl"
+f5 "$T/prefix/bin/f5-cli" update
+! grep -q 'has changed' "$T/out" && ok "$CASE says nothing about it" || no "expected no 'has changed'"
+printf '[Service]\nExecStart=old\n' >"$unit"
+release 1.2.2
+latest 1.2.2
+f5 "$T/prefix/bin/f5-cli" update
+grep -q 'has changed' "$T/out" && ok "update with the unit changed says so" || no "expected 'has changed'"
+printf '#!/bin/sh\nprintf "systemctl %%s\\n" "$*" >>"%s/systemctl.log"\nexit 1\n' "$T" >"$T/fakebin/systemctl"
+
 CASE="update when current"
 f5 "$T/prefix/bin/f5-cli" update
 rc=$?
@@ -122,7 +136,7 @@ rc=$?
 CASE="update to an older release"
 latest 1.1.0
 f5 "$T/prefix/bin/f5-cli" update
-[ "$(installed)" = "f5-cli 1.2.0" ] && ok "$CASE does not downgrade" || no "got $(installed)"
+[ "$(installed)" = "f5-cli 1.2.2" ] && ok "$CASE does not downgrade" || no "got $(installed)"
 
 CASE="update with a bad checksum"
 release 1.3.0
@@ -130,8 +144,8 @@ printf '%064d  f5-cli.tar.gz\n' 0 >"$T/rel/v1.3.0/SHA256SUMS"
 latest 1.3.0
 f5 "$T/prefix/bin/f5-cli" update
 rc=$?
-[ "$rc" -ne 0 ] && grep -q 'does not match' "$T/out" && [ "$(installed)" = "f5-cli 1.2.0" ] \
-  && ok "$CASE is refused" || no "expected a refusal and 1.2.0 kept (exit $rc, $(installed))"
+[ "$rc" -ne 0 ] && grep -q 'does not match' "$T/out" && [ "$(installed)" = "f5-cli 1.2.2" ] \
+  && ok "$CASE is refused" || no "expected a refusal and 1.2.2 kept (exit $rc, $(installed))"
 
 CASE="update from a checkout"
 if [ -e "$ROOT/.git" ]; then
@@ -148,7 +162,10 @@ CASE="auto-update"
 release 1.4.0
 latest 1.4.0
 f5 env F5_AUTO_UPDATE=0 F5_CLIENT="$T/none" "$T/prefix/bin/f5-cli" up
-[ "$(installed)" = "f5-cli 1.2.0" ] && ok "$CASE is off with F5_AUTO_UPDATE=0" || no "got $(installed)"
+[ "$(installed)" = "f5-cli 1.2.2" ] && ok "$CASE is off with F5_AUTO_UPDATE=0" || no "got $(installed)"
+f5 env F5_CLIENT="$T/none" F5_CLI_RELEASES="http://127.0.0.1:1/r" "$T/prefix/bin/f5-cli" up
+[ "$(installed)" = "f5-cli 1.2.2" ] && ! grep -q 'latest release' "$T/out" \
+  && ok "$CASE quietly tries again when the releases page is unreachable" || no "got $(installed)"
 f5 env F5_CLIENT="$T/none" "$T/prefix/bin/f5-cli" up
 [ "$(installed)" = "f5-cli 1.4.0" ] && grep -q 'not found' "$T/out" \
   && ok "$CASE from up installs it and carries on" || no "expected 1.4.0 and the client check, got $(installed)"
@@ -156,6 +173,17 @@ release 1.5.0
 latest 1.5.0
 f5 env F5_CLIENT="$T/none" "$T/prefix/bin/f5-cli" up
 [ "$(installed)" = "f5-cli 1.4.0" ] && ok "$CASE looks only once a day" || no "got $(installed)"
+
+CASE="install from a tagged checkout"
+if command -v git >/dev/null; then
+  g=$T/tagged
+  source_tree "$g" dev
+  git -C "$g" init -q && git -C "$g" add -A \
+    && git -C "$g" -c user.name=t -c user.email=t@t commit -qm t && git -C "$g" tag v9.9.9
+  f5 /bin/bash "$g/install.sh" --prefix "$T/tagged-prefix"
+  v=$("$T/tagged-prefix/bin/f5-cli" version)
+  [ "${v#f5-cli 9.9.9-}" != "$v" ] && ok "$CASE is not a release" || no "got $v"
+fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
