@@ -7,12 +7,17 @@ StartLimitIntervalSec=900
 StartLimitBurst=3
 
 [Service]
-Type=oneshot
-RemainAfterExit=yes
+# `up` connects, then `watch` reports the unit ready and lasts as long as the
+# tunnel does, so a dropped tunnel fails the unit, `down` puts DNS back, and
+# Restart= connects again. TimeoutStartSec bounds the `up`.
+Type=notify
+NotifyAccess=all
 # The user manager starts before the network is usable, so wait for the portal
 # to resolve rather than failing the first attempt.
 Environment=F5_CLI_NETWORK_WAIT=180
-ExecStart=@BIN@ up
+# Tells f5-cli it is the unit's own up and down, not to go through the unit.
+Environment=F5_CLI_UNIT=1
+ExecStart=/bin/sh -c '@BIN@ up && exec @BIN@ watch'
 ExecStop=@BIN@ down
 TimeoutStartSec=420
 Restart=on-failure

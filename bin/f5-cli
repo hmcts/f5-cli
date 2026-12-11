@@ -64,10 +64,14 @@ STATEDIR=${XDG_STATE_HOME:-$HOME/.local/state}/f5-cli
 SIDFILE=$STATEDIR/sid
 # The VPN's resolvers as svpn last set them, so they can be recognised once it has gone.
 VPN_DNS_FILE=$STATEDIR/vpn-dns
-# Left by `down` so `check` knows the VPN is meant to be off; `up` clears it.
-DOWN_FILE=$STATEDIR/down
 # F5_RESOLV_CONF is for the tests.
 RESOLV_CONF=${F5_RESOLV_CONF:-/etc/resolv.conf}
+# The systemd user unit that `install.sh --autostart` installs; empty for the tests.
+SERVICE=${F5_CLI_SERVICE-f5-cli.service}
+# Seconds between `watch`'s looks at the tunnel, and how long it may be gone
+# before `watch` gives up on it.
+WATCH_INTERVAL=${F5_CLI_WATCH_INTERVAL:-5}
+WATCH_GRACE=${F5_CLI_WATCH_GRACE:-30}
 
 # On Linux one binary, f5vpn-ng, handles both f5-vpn:// and f5-epi://. On
 # macOS they are two apps, and both are driven through LaunchServices.
@@ -738,7 +742,6 @@ new_tunnel() {
 cmd_up() {
   local sid resource uri others i iface before n prev
   require_client
-  rm -f "$DOWN_FILE"
   iface=$(tunnel_iface) || iface=
   if [ -n "$iface" ] && [ "$(route_count "$iface")" -gt 5 ]; then
     msg "already connected ($(route_count "$iface") routes on $iface)"; return 0
@@ -835,25 +838,59 @@ cmd_down() {
     fi
   fi
   rm -f "$IFACE_FILE"
-  { mkdir -p "$STATEDIR" && : >"$DOWN_FILE"; } 2>/dev/null || true
   restore_resolv_conf
   msg "disconnected"
 }
 
-# Fails only when the VPN should be up and the tunnel has gone, which leaves
-# svpn's DNS in place and nothing resolving. f5-cli-check.timer restarts
-# f5-cli.service when it does.
-cmd_check() {
+# Whether the tunnel is up with its routes, as svpn leaves it once connected.
+connected() {
   local iface
-  iface=$(tunnel_iface) && [ "$(route_count "$iface")" -gt 5 ] && return 0
-  # An up or down is under way.
-  lock -n || return 0
-  if [ -e "$DOWN_FILE" ]; then
-    restore_resolv_conf
-    return 0
+  iface=$(tunnel_iface) && [ "$(route_count "$iface")" -gt 5 ]
+}
+
+# Runs for as long as the tunnel lasts, so that f5-cli.service ends when it
+# drops and systemd reconnects it. Without that, svpn's DNS outlives the
+# tunnel and nothing resolves until the next `up`. svpn rides out short
+# outages on its own, so only one lasting WATCH_GRACE seconds counts.
+cmd_watch() {
+  local gone=0
+  if [ -n "${NOTIFY_SOCKET:-}" ]; then systemd-notify --ready || true; fi
+  while sleep "$WATCH_INTERVAL"; do
+    if connected && pgrep -x svpn >/dev/null; then
+      gone=0
+      continue
+    fi
+    gone=$((gone + WATCH_INTERVAL))
+    if [ "$gone" -ge "$WATCH_GRACE" ]; then
+      warn "the tunnel has dropped — $SERVICE will reconnect"
+      return 1
+    fi
+  done
+}
+
+# Whether `up` and `down` should go through $SERVICE, which watches the tunnel
+# it brings up. Not from inside the unit, where they are its own commands.
+service_managed() {
+  [ "$OS" = Linux ] && [ -n "$SERVICE" ] && [ -z "${F5_CLI_UNIT:-}" ] || return 1
+  command -v systemctl >/dev/null || return 1
+  systemctl --user is-enabled --quiet "$SERVICE" 2>/dev/null
+}
+
+# Starts or stops $SERVICE, then shows what that run's `up` or `down` said.
+via_service() {
+  local id cursor rc=0
+  # An `up` asked for at the keyboard gets another go after a lapsed sign-in
+  # has run the unit into its start limit.
+  [ "$1" = start ] && systemctl --user reset-failed "$SERVICE" 2>/dev/null
+  [ "$1" = stop ] && id=$(systemctl --user show -p InvocationID --value "$SERVICE" 2>/dev/null)
+  cursor=$(journalctl --user -n 0 --show-cursor --no-pager 2>/dev/null | sed -n 's/^-- cursor: //p')
+  systemctl --user "$1" "$SERVICE" || rc=$?
+  [ "$1" = start ] && id=$(systemctl --user show -p InvocationID --value "$SERVICE" 2>/dev/null)
+  if [ -n "${id:-}" ] && [ -n "$cursor" ]; then
+    journalctl --user --after-cursor "$cursor" "_SYSTEMD_INVOCATION_ID=$id" -t f5-cli -t sh -o cat --no-pager 2>/dev/null || true
   fi
-  warn "the tunnel has dropped${iface:+ ($(route_count "$iface") route(s) on $iface)}"
-  return 1
+  [ "$rc" = 0 ] || warn "systemctl --user $1 $SERVICE failed — see: journalctl --user -u $SERVICE"
+  return "$rc"
 }
 
 cmd_status() {
@@ -1155,10 +1192,10 @@ usage: f5-cli <command>
   up        connect, refreshing the portal session headlessly if needed
   down      disconnect
   status    show the tunnel; exits non-zero when not connected
-  check     exit non-zero if the tunnel has dropped since the last 'up'
   session   check the portal session, refreshing it if needed
   version   print the version
   dns       print the resolver lines of /etc/resolv.conf (nothing on macOS)
+  watch     wait until the tunnel drops, then exit non-zero (f5-cli.service runs it)
 
   bridge status   whether the bridge for containers answers
   bridge serve    run the bridge (install.sh --bridge does this for you)
@@ -1166,6 +1203,9 @@ usage: f5-cli <command>
 In a container, status, up, down, login, session and dns run on the host
 through its bridge — see 'install.sh --bridge'. After an up or down there, the
 container copies the host's DNS when it shares the host's network.
+
+With f5-cli.service enabled ('install.sh --autostart'), up and down start and
+stop the service, which reconnects the VPN if the tunnel drops.
 
 portal: $PORTAL   config: $CONFIG
 EOF
@@ -1189,10 +1229,26 @@ if in_container; then
 fi
 
 case "${1:-help}" in
-  up)                  take_lock; cmd_up ;;
-  down)                take_lock; cmd_down ;;
+  up)
+    if service_managed; then
+      if systemctl --user is-active --quiet "$SERVICE"; then
+        msg "already connected ($SERVICE is running)"
+      else
+        via_service start
+      fi
+    else
+      take_lock; cmd_up
+    fi
+    ;;
+  down)
+    if service_managed && systemctl --user is-active --quiet "$SERVICE"; then
+      via_service stop
+    else
+      take_lock; cmd_down
+    fi
+    ;;
+  watch)               cmd_watch ;;
   status)              cmd_status ;;
-  check)               exec 9>"$RUNDIR/lock"; cmd_check ;;
   login)               take_lock; cmd_login ;;
   session)             take_lock; cmd_session ;;
   version|--version)   echo "f5-cli $VERSION" ;;
