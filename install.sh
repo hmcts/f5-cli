@@ -154,11 +154,14 @@ check_deps() {
 install_unit() {
   command -v systemctl >/dev/null || die "--autostart needs systemd"
   mkdir -p "$UNIT_DIR"
-  sed "s|@BIN@|$BIN|g" "$SRC/systemd/$UNIT" >"$UNIT_DIR/$UNIT"
+  local changed=0
+  sed "s|@BIN@|$BIN|g" "$SRC/systemd/$UNIT" >"$UNIT_DIR/$UNIT.new"
+  cmp -s "$UNIT_DIR/$UNIT.new" "$UNIT_DIR/$UNIT" || changed=1
+  mv "$UNIT_DIR/$UNIT.new" "$UNIT_DIR/$UNIT"
   systemctl --user daemon-reload
   systemctl --user enable "$UNIT"
   msg "installed and enabled $UNIT_DIR/$UNIT"
-  if systemctl --user is-active --quiet "$UNIT"; then
+  if [ "$changed" = 1 ] && systemctl --user is-active --quiet "$UNIT"; then
     msg "it is running the old unit until: systemctl --user restart $UNIT (this reconnects)"
   fi
   if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" = yes ]; then
